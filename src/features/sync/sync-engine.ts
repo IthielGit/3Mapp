@@ -272,21 +272,45 @@ async function applyPage(database: AppDatabase, rows: RemoteRow[]): Promise<{ ap
   return { applied, skipped };
 }
 
-/** Lit les changements serveur par pages, à partir du curseur, et les applique. */
+/** Valeur entre guillemets pour un filtre PostgREST `or` (les dates contiennent « : » et « . », réservés). */
+function quoteFilter(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+}
+
+/** Position stricte dans l'ordre de lecture (changed_at, table_name, record_id). */
+export function afterRowFilter(last: { changed_at: string; table_name: string; record_id: string }): string {
+  const at = quoteFilter(last.changed_at);
+  const table = quoteFilter(last.table_name);
+  const record = quoteFilter(last.record_id);
+  return [
+    `changed_at.gt.${at}`,
+    `and(changed_at.eq.${at},table_name.gt.${table})`,
+    `and(changed_at.eq.${at},table_name.eq.${table},record_id.gt.${record})`,
+  ].join(",");
+}
+
+/**
+ * Lit les changements serveur par pages, à partir du curseur, et les applique.
+ * Toutes les lignes d'un même envoi partagent le même changed_at (now() du serveur) : la page suivante
+ * reprend donc après (changed_at, table_name, record_id), jamais après la seule date. Sinon, une page
+ * coupée au milieu d'un envoi perdait le reste de cet envoi (soldes faux après un rechargement complet).
+ */
 async function pullChanges(
   client: SupabaseClient,
   database: AppDatabase,
 ): Promise<{ applied: number; skipped: number }> {
   const state = await getState(database);
-  let since = state?.cursor ? overlapSince(state.cursor) : EPOCH;
+  const since = state?.cursor ? overlapSince(state.cursor) : EPOCH;
+  let after: RemoteRow | undefined;
   let applied = 0;
   let skipped = 0;
   for (;;) {
-    const { data, error } = await client
-      .from("sync_records")
-      .select("table_name,record_id,updated_at,deleted,data,changed_at")
-      .gt("changed_at", since)
+    const base = client.from("sync_records").select("table_name,record_id,updated_at,deleted,data,changed_at");
+    const filtered = after ? base.or(afterRowFilter(after)) : base.gt("changed_at", since);
+    const { data, error } = await filtered
       .order("changed_at", { ascending: true })
+      .order("table_name", { ascending: true })
+      .order("record_id", { ascending: true })
       .limit(PULL_PAGE);
     if (error) throw classify(error);
     const rows = (data ?? []) as RemoteRow[];
@@ -294,10 +318,10 @@ async function pullChanges(
     const result = await applyPage(database, rows);
     applied += result.applied;
     skipped += result.skipped;
-    const last = rows[rows.length - 1]?.changed_at;
-    if (!last) break;
-    await saveState(database, { cursor: last });
-    since = last;
+    const last = rows[rows.length - 1];
+    if (!last?.changed_at) break;
+    await saveState(database, { cursor: last.changed_at });
+    after = last;
     if (rows.length < PULL_PAGE) break;
   }
   return { applied, skipped };

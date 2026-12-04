@@ -60,9 +60,10 @@ function fakeServer(targetRows: Record<string, unknown>[], onRpc?: (fn: string, 
     rpc,
     from: vi.fn(() => ({
       select: () => ({
-        gt: () => ({
-          order: () => ({ limit: async () => ({ data: [], error: null }) }),
-        }),
+        gt: () => {
+          const query = { order: () => query, limit: async () => ({ data: [], error: null }) };
+          return query;
+        },
       }),
     })),
   };

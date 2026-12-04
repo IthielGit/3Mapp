@@ -25,7 +25,8 @@ function fakeServer(initial: Row[] = [], minClientVersion = 2, legacy = false) {
   const rows = new Map<string, Row>();
   let tick = 0;
   const stamp = () => new Date(Date.parse("2030-01-01T00:00:00.000Z") + ++tick * 1000).toISOString();
-  for (const row of initial) rows.set(`${row.table_name}|${row.record_id}`, { ...row, changed_at: stamp() });
+  // Une ligne fournie avec son changed_at le garde (lignes d'un même envoi : même date serveur).
+  for (const row of initial) rows.set(`${row.table_name}|${row.record_id}`, { ...row, changed_at: row.changed_at ?? stamp() });
   const pushes: Row[][] = [];
 
   const client = {
@@ -47,17 +48,31 @@ function fakeServer(initial: Row[] = [], minClientVersion = 2, legacy = false) {
     from: vi.fn(() => ({
       select: (_columns: string, options?: { head?: boolean }) => {
         if (options?.head) return Promise.resolve({ count: rows.size, error: null });
-        let since = "";
+        // Position (changed_at, table_name, record_id) après laquelle lire, comme la requête PostgREST.
+        let after: [string, string, string] = ["", "", ""];
+        const position = (row: Row): [string, string, string] => [
+          String(row.changed_at),
+          String(row.table_name),
+          String(row.record_id),
+        ];
+        const compare = (a: [string, string, string], b: [string, string, string]): number =>
+          a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]) || a[2].localeCompare(b[2]);
         const builder = {
           gt: (_column: string, value: string) => {
-            since = value;
+            after = [value, "￿", "￿"];
+            return builder;
+          },
+          or: (filter: string) => {
+            const values = [...filter.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m) => m[1] ?? "");
+            // Dernière clause : changed_at, table_name, record_id de la dernière ligne lue.
+            after = [values[3] ?? "", values[4] ?? "", values[5] ?? ""];
             return builder;
           },
           order: () => builder,
           limit: async (n: number) => ({
             data: [...rows.values()]
-              .filter((row) => String(row.changed_at) > since)
-              .sort((a, b) => String(a.changed_at).localeCompare(String(b.changed_at)))
+              .filter((row) => compare(position(row), after) > 0)
+              .sort((a, b) => compare(position(a), position(b)))
               .slice(0, n),
             error: null,
           }),
@@ -197,6 +212,27 @@ describe("envoi et réception", () => {
     expect(await db.reconciliations.get(id)).toBeDefined();
     expect(await db.syncOutbox.count()).toBe(0);
     expect(server.pushes.flat()).toHaveLength(0);
+  });
+
+  it("récupère toutes les lignes quand une page se termine au milieu d'un même envoi (même changed_at)", async () => {
+    // Retour de consultation : tout le compte est relu. Des centaines de lignes partagent la date du même envoi.
+    const sameInstant = "2030-06-01T10:00:00.123456+00:00";
+    const initial: Row[] = Array.from({ length: 1200 }, (_, i) => {
+      const id = `77777777-7777-4777-8777-${String(i).padStart(12, "0")}`;
+      return {
+        table_name: "reconciliations",
+        record_id: id,
+        updated_at: "2026-01-05T00:00:00.000Z",
+        deleted: false,
+        data: recon(id, "2026-01-05T00:00:00.000Z"),
+        changed_at: i < 700 ? sameInstant : "2030-06-01T10:00:01.000000+00:00",
+      };
+    });
+    const server = fakeServer(initial);
+
+    await enableSync(server.client, USER, "remote", db);
+
+    expect(await db.reconciliations.count()).toBe(1200);
   });
 
   it("ne supprime pas un enregistrement modifié localement après la suppression distante", async () => {
